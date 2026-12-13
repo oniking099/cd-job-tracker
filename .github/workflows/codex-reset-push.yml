@@ -1,0 +1,107 @@
+name: Codex Reset Push
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/codex-reset-push.yml']
+
+concurrency:
+  group: codex-reset-push
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check confirmed public Codex resets
+        env:
+          ALLOW_DELIVERY: ${{ github.event_name == 'schedule' }}
+          PUSH_KEY: ${{ github.event_name == 'schedule' && secrets.SERVER_CHAN_SENDKEY || '' }}
+        run: |
+          node <<'CODEX_RESET_JS'
+          function select(rows, now, floor, seen) {
+            const best = new Map();
+            for (const row of rows) {
+              if (row?.type !== "global" || !Array.isArray(row.posts)) continue;
+              const link = /^https:\/\/(?:x\.com|twitter\.com)\/thsottiaux\/status\/(\d{18,20})(?:[?#].*)?$/i.exec(row.announcementUrl ?? "");
+              const at = Date.parse(row.confirmedAtUtc);
+              if (!link || !(at > floor && at <= now && now - at <= 36 * 3600000)) continue;
+              const id = link[1];
+              if (BigInt(id) <= BigInt(seen)) continue;
+              const post = row.posts.find(p => p?.id === id && p.role === "confirm");
+              if (!post || Math.abs(Date.parse(post.posted_at) - at) > 60000 || !Number.isFinite(Date.parse(post.posted_at))) continue;
+              const t = String(post.text_original ?? "").replace(/https?:\/\/\S+/gi, "").trim();
+              if (!/\b(?:reset (?:has |is |was )?(?:landed|done|complete[d]?)|(?:usage )?limits have been reset|reset all propagated|it is all propagated|we(?:'ve| have) reset|reset is now live)\b/i.test(t) ||
+                  /\b(?:not yet|hasn't|haven't|isn't|will be|should be|soon|banked)\b|\?/i.test(t)) continue;
+              best.set(id, { id, at, url: "https://x.com/thsottiaux/status/" + id });
+            }
+            return [...best.values()].sort((a,b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
+          }
+          async function main() {
+            const {execFileSync} = require("node:child_process");
+            const git = (args, input) => execFileSync("git", args, {encoding:"utf8", input, timeout:20000}).trim();
+            const ref = "refs/heads/codex-reset-notified";
+            const floor = Date.parse("2026-12-13T05:22:35Z");
+            const dry = process.env.ALLOW_DELIVERY !== "true";
+            const configured = Boolean(process.env.PUSH_KEY);
+            const data = await fetch("https://willcodexresets.com/api/resets?limit=20&type=global",
+                {signal:AbortSignal.timeout(15000), redirect:"error"});
+            if (!data.ok) throw new Error("Reset feed HTTP " + data.status);
+            const doc = await data.json();
+            if (!Array.isArray(doc?.resets) || !doc.resets.length) throw new Error("Unexpected reset feed schema");
+            const now = Date.now();
+            const head = git(["ls-remote","origin",ref]).split(/\s+/)[0];
+            let seen = "0";
+            if (head) {
+              if(!/^[a-f0-9]{40}$/.test(head)) throw new Error("Unexpected state ref");
+              git(["fetch","--no-tags","--depth=1","origin",ref]);
+              seen = git(["show","FETCH_HEAD:last-id.txt"]);
+              if(!/^\d{18,20}$/.test(seen)) throw new Error("Unexpected notification state");
+            }
+            if (dry) {
+              console.log("Reset feed validated; pending=" + select(doc.resets,now,floor,seen).length + "; delivery disabled.");
+              return;
+            }
+            for (const event of select(doc.resets,now,floor,seen).slice(0,1)) {
+              if (!configured) throw new Error("ServerChan secret unavailable.");
+              const key = process.env.PUSH_KEY;
+              if (!/^[A-Za-z0-9_-]+$/.test(key)) throw new Error("Unexpected ServerChan secret format.");
+              const blob = git(["hash-object","-w","--stdin"],event.id+"\n");
+              const tree = git(["mktree"],"100644 blob "+blob+"\tlast-id.txt\n");
+              const commit = git(["-c","user.name=github-actions[bot]","-c","user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                                  "commit-tree",tree,...(head?["-p",head]:[]),"-m","Record Codex reset notification attempt"]);
+              // Reserve before posting. An ambiguous provider response is never automatically resent.
+              git(["push","origin",commit+":"+ref]);
+              const parts = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",
+                month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}).formatToParts(new Date(event.at));
+              const f = Object.fromEntries(parts.map(x=>[x.type,x.value]));
+              const when = f.month+"月"+f.day+"日 "+f.hour+":"+f.minute;
+              let result;
+              try {
+                const http = await fetch("https://sctapi.ftqq.com/"+encodeURIComponent(key)+".send",{
+                  method:"POST", redirect:"error", signal:AbortSignal.timeout(12000),
+                  body:new URLSearchParams({title:"Codex 额度重置已确认｜"+when+"（北京时间）",
+                    desp:"Tibo 已确认本轮公开重置完成。个人到账以 Codex 用量页为准。\n\n[查看原帖]("+event.url+")"})
+                });
+                if (http.ok) result = await http.json();
+              } catch {}
+              if (result?.code !== 0) throw new Error("ServerChan acceptance not confirmed; not resent.");
+              console.log("ServerChan accepted the confirmed reset.");
+              return;
+            }
+            console.log("No new confirmed reset.");
+          }
+          main().catch(e=>{
+            // Avoid logging networking errors that could contain a URL with the push token.
+            console.error((/^(Reset feed HTTP |Unexpected |ServerChan )/.test(e.message))?e.message:"Codex reset check failed.");
+            process.exitCode=1;
+          });
+          CODEX_RESET_JS
